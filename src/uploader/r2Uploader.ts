@@ -1,5 +1,5 @@
 import { UploaderUtils } from '../uploader/uploaderUtils';
-import * as AWS from 'aws-sdk';
+import S3 from 'aws-sdk/clients/s3';
 
 export interface R2Setting {
   accessKeyId: string;
@@ -11,13 +11,13 @@ export interface R2Setting {
 }
 
 export class R2Uploader {
-  private readonly r2: AWS.S3;
+  private readonly r2: S3;
   private readonly bucket: string;
   private readonly pathTemplate: string;
   private readonly customDomainName: string;
 
   constructor(setting: R2Setting) {
-    this.r2 = new AWS.S3({
+    this.r2 = new S3({
       accessKeyId: setting.accessKeyId,
       secretAccessKey: setting.secretAccessKey,
       endpoint: setting.endpoint,
