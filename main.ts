@@ -5,7 +5,6 @@ import {
   MarkdownView,
   Modal,
   Notice,
-  normalizePath,
   Plugin,
   PluginSettingTab,
   Setting,
@@ -1043,40 +1042,14 @@ export default class R2UploaderPlugin extends Plugin {
     // First, upload all images and collect replacements
     for (const imageTag of localImageTags) {
       try {
-        // Resolve the image path using the same logic as obsidian-image-upload-toolkit
-        const { resolvedPath } = ImageTagProcessor.resolveImagePath(
-          imageTag.imagePath,
-          this.app
-        );
-        const normalizedPath = normalizePath(resolvedPath);
-
-        // 1) 기본 경로로 먼저 찾기
-        let file = this.app.vault.getAbstractFileByPath(normalizedPath) as TFile | null;
-
-        // 2) 실패하면, Obsidian의 링크 해석 로직(metadataCache)을 사용해서 전역 검색
-        if (!file) {
-          const activeFile = fileContext;
-          if (activeFile) {
-            const linked = this.app.metadataCache.getFirstLinkpathDest(
-              imageTag.imagePath,
-              activeFile.path
-            );
-            if (linked) {
-              file = linked as TFile;
-            }
-          }
-        }
-
-        // 3) 그래도 못 찾으면, vault 내 모든 파일 이름을 전역 검색
-        if (!file) {
-          const imageName = imageTag.imagePath.split('/').pop();
-          const allFiles = this.app.vault.getFiles();
-          file = allFiles.find((f: TFile) => f.name === imageName) ?? null;
-        }
+        const imagePath = imageTag.originalText.startsWith('![[')
+          ? imageTag.imagePath.split('|', 1)[0]
+          : imageTag.imagePath;
+        const file = ImageTagProcessor.resolveImagePath(imagePath, this.app, fileContext);
 
         if (!file) {
           new Notice(
-            `${this.t('fileNotFound')}: ${imageTag.imagePath} (resolved to: ${normalizedPath}) in "${fileContext.name}". Tried global search but could not locate the file.`
+            `${this.t('fileNotFound')}: ${imageTag.imagePath} in "${fileContext.name}".`
           );
           errorCount++;
           continue;

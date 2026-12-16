@@ -1,4 +1,4 @@
-import { Editor, MarkdownView, TFile, normalizePath } from 'obsidian';
+import { App, TFile, normalizePath } from 'obsidian';
 import * as path from 'path';
 
 export const ACTION_PUBLISH = 'publish';
@@ -61,35 +61,33 @@ export default class ImageTagProcessor {
   }
 
   static resolveImagePath(
-    imageName: string,
-    app: any
-  ): { resolvedPath: string; name: string } {
-    let pathName = imageName;
-
-    if (pathName.indexOf('/') < 0) {
-      // @ts-ignore: config is not defined in vault api, but available
-      const attachmentFolderPath = app.vault.config.attachmentFolderPath;
-      pathName = path.join(attachmentFolderPath, pathName);
-      if (attachmentFolderPath.startsWith('.')) {
-        pathName = './' + pathName;
-      }
-    } else {
-      imageName = imageName.substring(pathName.lastIndexOf('/') + 1);
+    imagePath: string,
+    app: App,
+    sourceFile: TFile
+  ): TFile | null {
+    const linked = app.metadataCache.getFirstLinkpathDest(imagePath, sourceFile.path);
+    if (linked instanceof TFile) {
+      return linked;
     }
 
-    // Handle relative paths: ./ and ../
-    if (pathName.startsWith('./') || pathName.startsWith('../')) {
-      const activeFile = app.workspace.getActiveFile();
-      if (!activeFile || !activeFile.parent) {
-        throw new Error('No active file found');
-      }
-      const parentPath = activeFile.parent.path;
-      // Normalize the path to resolve ../ and ./
-      const normalizedPath = path.normalize(path.join(parentPath, pathName));
-      return { resolvedPath: normalizedPath, name: imageName };
-    } else {
-      return { resolvedPath: pathName, name: imageName };
+    // Retain the attachment-folder fallback for links missing from the metadata cache.
+    const vault = app.vault as App['vault'] & {
+      config?: { attachmentFolderPath?: string };
+    };
+    const attachmentFolder = vault.config?.attachmentFolderPath ?? '';
+    const candidate = imagePath.includes('/')
+      ? imagePath
+      : [attachmentFolder, imagePath].filter(Boolean).join('/');
+    const resolvedPath = /^(?:\.\.?)(?:\/|$)/.test(candidate)
+      ? path.posix.join(path.posix.dirname(sourceFile.path), candidate)
+      : candidate;
+    const file = vault.getAbstractFileByPath(normalizePath(resolvedPath));
+    if (file instanceof TFile) {
+      return file;
     }
+
+    const imageName = path.posix.basename(imagePath);
+    return vault.getFiles().find(file => file.name === imageName) ?? null;
   }
 
   static isLocalImage(imagePath: string): boolean {
