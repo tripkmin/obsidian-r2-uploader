@@ -2,6 +2,7 @@ import {
   App,
   Editor,
   EditorPosition,
+  MarkdownFileInfo,
   MarkdownView,
   Modal,
   Notice,
@@ -22,9 +23,8 @@ import ImageTagProcessor, { ImageTag } from './src/uploader/imageTagProcessor';
 // Helper class to create a copy of paste event for local paste
 class PasteEventCopy extends ClipboardEvent {
   constructor(originalEvent: ClipboardEvent) {
-    const { files } = originalEvent.clipboardData;
     const dt = new DataTransfer();
-    for (const file of files) {
+    for (const file of Array.from(originalEvent.clipboardData?.files ?? [])) {
       dt.items.add(file);
     }
     super('paste', { clipboardData: dt });
@@ -45,6 +45,8 @@ const generatePseudoRandomId = (generatedIdLength = 5) => {
 // Remember to rename these classes and interfaces!
 
 type Language = 'en' | 'ko';
+
+const BYTES_PER_MB = 1_000_000;
 
 interface Translations {
   // General
@@ -109,6 +111,10 @@ interface Translations {
   showProgressModalDesc: string;
   confirmBeforeUpload: string;
   confirmBeforeUploadDesc: string;
+  confirmLargeUploads: string;
+  confirmLargeUploadsDesc: string;
+  largeUploadThreshold: string;
+  largeUploadConfirmation: string;
   downloadExternalImages: string;
   downloadExternalImagesDesc: string;
   language: string;
@@ -181,6 +187,10 @@ const translations: Record<Language, Translations> = {
     showProgressModalDesc: 'Show a modal dialog with detailed progress when uploading images (auto close in 3s). If disabled, a simpler status indicator will be used.',
     confirmBeforeUpload: 'Confirm before upload',
     confirmBeforeUploadDesc: 'Show confirmation dialog before uploading images.',
+    confirmLargeUploads: 'Confirm large uploads',
+    confirmLargeUploadsDesc: 'Ask before uploading files at or above the size threshold.',
+    largeUploadThreshold: 'Upload confirmation threshold (MB)',
+    largeUploadConfirmation: 'These files are at least {threshold} MB. Continue with the R2 upload?',
     downloadExternalImages: 'Download external images',
     downloadExternalImagesDesc: 'Download external images (http/https URLs) and upload them to R2. When enabled, external image URLs will be downloaded and replaced with R2 URLs.',
     language: 'Language',
@@ -251,6 +261,10 @@ const translations: Record<Language, Translations> = {
     showProgressModalDesc: '이미지 업로드 시 상세 진행 상황을 모달 대화상자로 표시합니다 (3초 후 자동 닫힘). 비활성화하면 더 간단한 상태 표시기를 사용합니다.',
     confirmBeforeUpload: '업로드 전 확인',
     confirmBeforeUploadDesc: '이미지 업로드 전 확인 대화상자를 표시합니다.',
+    confirmLargeUploads: '대용량 업로드 전 확인',
+    confirmLargeUploadsDesc: '설정한 용량 이상의 파일을 올리기 전에 확인창을 표시합니다.',
+    largeUploadThreshold: '업로드 확인 기준 용량 (MB)',
+    largeUploadConfirmation: '{threshold}MB 이상인 파일이 있습니다. R2 업로드를 진행하시겠습니까?',
     downloadExternalImages: '외부 이미지 다운로드',
     downloadExternalImagesDesc: '외부 이미지(http/https URL)를 다운로드하여 R2에 업로드합니다. 활성화하면 외부 이미지 URL이 다운로드되어 R2 URL로 교체됩니다.',
     language: '언어',
@@ -286,6 +300,8 @@ interface R2UploaderSettings {
   ignoreNoteProperties: boolean;
   showProgressModal: boolean;
   confirmBeforeUpload: boolean;
+  confirmLargeUploads: boolean;
+  largeUploadThresholdMB: number;
   downloadExternalImages: boolean;
   language: Language;
 }
@@ -305,6 +321,8 @@ const DEFAULT_SETTINGS: R2UploaderSettings = {
   ignoreNoteProperties: true,
   showProgressModal: true,
   confirmBeforeUpload: true,
+  confirmLargeUploads: true,
+  largeUploadThresholdMB: 50,
   downloadExternalImages: false,
   language: 'en',
 };
@@ -447,7 +465,7 @@ export default class R2UploaderPlugin extends Plugin {
       this.app.workspace.on('editor-paste', this.handlePasteEvent.bind(this))
     );
 
-    // Register drop event listener for automatic image upload
+    // Register drop event listener for automatic media upload
     this.registerEvent(
       this.app.workspace.on('editor-drop', this.handleDropEvent.bind(this))
     );
@@ -488,9 +506,9 @@ export default class R2UploaderPlugin extends Plugin {
   private async handlePasteEvent(
     evt: ClipboardEvent,
     editor: Editor,
-    markdownView: MarkdownView
+    context: MarkdownView | MarkdownFileInfo
   ) {
-    if (evt instanceof PasteEventCopy) return;
+    if (evt.defaultPrevented || evt instanceof PasteEventCopy) return;
 
     if (!this.r2Uploader) {
       new Notice(this.t('notConfigured'));
@@ -553,6 +571,7 @@ export default class R2UploaderPlugin extends Plugin {
     if (files.length === 0) return;
 
     evt.preventDefault();
+    const note = context.file;
 
     if (this.settings.confirmBeforeUpload) {
       const modal = new UploadConfirmationModal(this.app, this, files);
@@ -569,50 +588,61 @@ export default class R2UploaderPlugin extends Plugin {
           }
           break;
         case false:
-          markdownView.currentMode.clipboardManager.handlePaste(new PasteEventCopy(evt));
+          this.pasteLocally(evt, context);
           return;
         default:
           return;
       }
     }
 
+    if (!(await this.confirmUploadsBySize(files)) || context.file !== note) return;
+
     for (const file of files) {
-      this.uploadFileAndEmbedR2Image(file).catch(() => {
-        markdownView.currentMode.clipboardManager.handlePaste(new PasteEventCopy(evt));
-      });
+      this.uploadFileAndEmbed(file, editor, context)
+        .catch(() => false)
+        .then(uploaded => {
+          if (!uploaded && context.file === note) this.pasteLocally(evt, context);
+        });
     }
+  }
+
+  private pasteLocally(evt: ClipboardEvent, context: MarkdownView | MarkdownFileInfo) {
+    if (!(context instanceof MarkdownView)) return;
+
+    // Obsidian's attachment paste handler is not part of the public API.
+    const mode = context.currentMode as typeof context.currentMode & {
+      clipboardManager?: { handlePaste(event: ClipboardEvent): void };
+    };
+    mode.clipboardManager?.handlePaste(new PasteEventCopy(evt));
   }
 
   private async handleDropEvent(
     evt: DragEvent,
     editor: Editor,
-    markdownView: MarkdownView
+    context: MarkdownView | MarkdownFileInfo
   ) {
+    if (evt.defaultPrevented) return;
+
+    const files = Array.from(evt.dataTransfer?.files ?? []).filter(
+      file => R2UploaderPlugin.isVideoFile(file) || file.type.startsWith('image/')
+    );
+    if (files.length === 0) return;
+
     if (!this.r2Uploader) {
+      if (files.some(R2UploaderPlugin.isVideoFile)) evt.preventDefault();
       new Notice(this.t('notConfigured'));
       return;
     }
-
-    const files: File[] = [];
-
-    if (evt.dataTransfer?.files) {
-      for (let i = 0; i < evt.dataTransfer.files.length; i++) {
-        const file = evt.dataTransfer.files[i];
-        if (file.type.startsWith('image/')) {
-          files.push(file);
-        }
-      }
-    }
-
-    if (files.length === 0) return;
 
     evt.preventDefault();
     evt.stopPropagation();
 
     const cursorPos = editor.getCursor();
+    const note = context.file;
 
-    if (this.settings.confirmBeforeUpload) {
-      const modal = new UploadConfirmationModal(this.app, this, files);
+    const images = files.filter(file => !R2UploaderPlugin.isVideoFile(file));
+    if (this.settings.confirmBeforeUpload && images.length > 0) {
+      const modal = new UploadConfirmationModal(this.app, this, images);
       modal.open();
 
       const userResp = await modal.response();
@@ -633,14 +663,39 @@ export default class R2UploaderPlugin extends Plugin {
       }
     }
 
-    for (const file of files) {
-      this.uploadFileAndEmbedR2Image(file, cursorPos).catch(error => {
+    if (!(await this.confirmUploadsBySize(files)) || context.file !== note) return;
+
+    files.forEach((file, index) => {
+      const position = index === 0 ? cursorPos : { line: cursorPos.line + index, ch: 0 };
+      this.uploadFileAndEmbed(file, editor, context, position).catch(error => {
         new Notice(`Failed to upload ${file.name}: ${error.message}`);
       });
-    }
+    });
+  }
+
+  private static isVideoFile(file: File): boolean {
+    return file.type.startsWith('video/') ||
+      (!file.type.startsWith('audio/') && ImageTagProcessor.isVideoAsset(file.name));
+  }
+
+  private async confirmUploadsBySize(files: File[]): Promise<boolean> {
+    if (!this.settings.confirmLargeUploads) return true;
+
+    const threshold = this.settings.largeUploadThresholdMB;
+    const largeFiles = files.filter(file => file.size >= threshold * BYTES_PER_MB);
+    if (largeFiles.length === 0) return true;
+
+    const modal = new LargeUploadConfirmationModal(this.app, this, largeFiles, threshold);
+    modal.open();
+    return modal.response;
   }
 
   async uploadImage(file: File): Promise<string | null> {
+    if (!(await this.confirmUploadsBySize([file]))) return null;
+    return this.uploadConfirmedFile(file);
+  }
+
+  private async uploadConfirmedFile(file: File): Promise<string | null> {
     if (!this.r2Uploader) {
       new Notice(this.t('notConfigured'));
       return null;
@@ -648,7 +703,13 @@ export default class R2UploaderPlugin extends Plugin {
 
     try {
       new Notice(`${this.t('uploading')} ${file.name} to R2...`);
-      const url = await this.r2Uploader.upload(file, '');
+      const extension = file.name.split('.').pop() ?? '';
+      const extensionType = R2UploaderPlugin.mimeTypeFromExtension(extension);
+      const contentType = (!file.type || file.type === 'application/octet-stream' ||
+        (extensionType.startsWith('video/') && !file.type.startsWith('video/')))
+        ? extensionType
+        : file.type;
+      const url = await this.r2Uploader.upload(file, contentType);
       new Notice(`${this.t('uploaded')}: ${url}`);
       return url;
     } catch (error) {
@@ -670,41 +731,35 @@ export default class R2UploaderPlugin extends Plugin {
     return urls;
   }
 
-  private async uploadFileAndEmbedR2Image(
+  private async uploadFileAndEmbed(
     file: File,
+    editor: Editor,
+    context: MarkdownView | MarkdownFileInfo,
     atPos?: EditorPosition
-  ): Promise<string> {
-    const pasteId = generatePseudoRandomId();
-    this.insertTemporaryText(pasteId, atPos);
-
-    let imgUrl: string;
-    try {
-      imgUrl = await this.uploadImage(file);
-      if (!imgUrl) {
-        throw new Error('Upload failed');
-      }
-    } catch (e) {
-      this.handleFailedUpload(pasteId, `Upload failed: ${e.message}`);
-      throw e;
-    }
-
-    this.embedMarkDownImage(pasteId, imgUrl, file);
-    return imgUrl;
-  }
-
-  private insertTemporaryText(pasteId: string, atPos?: EditorPosition) {
-    const progressText = R2UploaderPlugin.progressTextFor(pasteId);
-    const replacement = `${progressText}\n`;
-    const editor = this.activeEditor;
+  ): Promise<boolean> {
+    const note = context.file;
+    const progressText = `![Uploading file...${generatePseudoRandomId()}]()`;
+    const placeholder = `${progressText}\n`;
     if (atPos) {
-      editor.replaceRange(replacement, atPos, atPos);
+      editor.replaceRange(placeholder, atPos, atPos);
     } else {
-      editor.replaceSelection(replacement);
+      editor.replaceSelection(placeholder);
     }
+
+    const url = await this.uploadConfirmedFile(file);
+    const search = url ? progressText : placeholder;
+    const replacement = url ? R2UploaderPlugin.mediaEmbed(url, file) : '';
+    if (context.file === note && (!context.editor || context.editor === editor)) {
+      this.replaceFirstOccurrence(editor, search, replacement);
+    } else if (note) {
+      await this.app.vault.process(note, content => content.replace(search, () => replacement));
+    }
+    return url !== null;
   }
 
-  private static progressTextFor(id: string) {
-    return `![Uploading file...${id}]()`;
+  private static mediaEmbed(url: string, file: File): string {
+    const isVideo = this.isVideoFile(file) || ImageTagProcessor.isVideoAsset(url);
+    return isVideo ? `<video controls src="${url}"></video>` : `![](${url})`;
   }
 
   private static mimeTypeFromExtension(extension: string): string {
@@ -737,19 +792,6 @@ export default class R2UploaderPlugin extends Plugin {
     return fallback && fallback.extension === 'md' ? [fallback] : [];
   }
 
-  private embedMarkDownImage(pasteId: string, imageUrl: string, file: File) {
-    const progressText = R2UploaderPlugin.progressTextFor(pasteId);
-
-    const isVideo =
-      file.type?.startsWith('video/') ||
-      ImageTagProcessor.isVideoAsset(file.name) ||
-      ImageTagProcessor.isVideoAsset(imageUrl);
-
-    const embedTag = isVideo ? `<video controls src="${imageUrl}"></video>` : `![](${imageUrl})`;
-
-    this.replaceFirstOccurrence(this.activeEditor, progressText, embedTag);
-  }
-
   private generateUniqueFileName(originalName: string): string {
     const now = new Date();
     const timestamp =
@@ -774,11 +816,6 @@ export default class R2UploaderPlugin extends Plugin {
     return `${nameWithoutExt} ${timestamp}.${extension}`;
   }
 
-  private handleFailedUpload(pasteId: string, message: string) {
-    const progressText = R2UploaderPlugin.progressTextFor(pasteId);
-    this.replaceFirstOccurrence(this.activeEditor, progressText, `<!--${message}-->`);
-  }
-
   private replaceFirstOccurrence(
     editor: Editor,
     searchText: string,
@@ -791,11 +828,6 @@ export default class R2UploaderPlugin extends Plugin {
       const end = editor.offsetToPos(index + searchText.length);
       editor.replaceRange(replacement, start, end);
     }
-  }
-
-  private get activeEditor(): Editor {
-    const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
-    return mdView.editor;
   }
 
   async uploadImagesAndInsert(files: File[]): Promise<void> {
@@ -817,13 +849,7 @@ export default class R2UploaderPlugin extends Plugin {
 
     if (uploads.length > 0) {
       // Generate image/video tags with actual uploaded URLs
-      const mediaTags = uploads.map(({ url, file }) => {
-        const isVideo =
-          file.type?.startsWith('video/') ||
-          ImageTagProcessor.isVideoAsset(file.name) ||
-          ImageTagProcessor.isVideoAsset(url);
-        return isVideo ? `<video controls src="${url}"></video>` : `![](${url})`;
-      });
+      const mediaTags = uploads.map(({ url, file }) => R2UploaderPlugin.mediaEmbed(url, file));
 
       // Insert image tags at cursor position
       const cursor = editor.getCursor();
@@ -1339,6 +1365,48 @@ interface UploadConfirmationResponse {
   alwaysUpload?: boolean;
 }
 
+class LargeUploadConfirmationModal extends Modal {
+  private resolveResponse!: (confirmed: boolean) => void;
+  readonly response = new Promise<boolean>(resolve => { this.resolveResponse = resolve; });
+
+  constructor(
+    app: App,
+    private readonly plugin: R2UploaderPlugin,
+    private readonly files: File[],
+    private readonly threshold: number
+  ) {
+    super(app);
+  }
+
+  onOpen() {
+    this.titleEl.setText(this.plugin.t('r2Uploader'));
+    this.contentEl.createEl('p', {
+      text: this.plugin.t('largeUploadConfirmation', { threshold: this.threshold }),
+    });
+    const list = this.contentEl.createEl('ul');
+    const formatter = new Intl.NumberFormat(this.plugin.settings.language, {
+      maximumFractionDigits: 2,
+    });
+    for (const file of this.files) {
+      list.createEl('li', { text: `${file.name} (${formatter.format(file.size / BYTES_PER_MB)} MB)` });
+    }
+
+    const buttons = this.contentEl.createDiv('modal-button-container');
+    const cancel = buttons.createEl('button', { text: this.plugin.t('cancel') });
+    cancel.onclick = () => this.close();
+    const upload = buttons.createEl('button', { text: this.plugin.t('upload'), cls: 'mod-cta' });
+    upload.onclick = () => {
+      this.resolveResponse(true);
+      this.close();
+    };
+  }
+
+  onClose() {
+    this.resolveResponse(false);
+    this.contentEl.empty();
+  }
+}
+
 class PublishPageModal extends Modal {
   plugin: R2UploaderPlugin;
 
@@ -1465,6 +1533,33 @@ class R2UploaderSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           })
       );
+
+    new Setting(containerEl)
+      .setName(this.plugin.t('confirmLargeUploads'))
+      .setDesc(this.plugin.t('confirmLargeUploadsDesc'))
+      .addToggle(toggle =>
+        toggle.setValue(this.plugin.settings.confirmLargeUploads).onChange(async value => {
+          this.plugin.settings.confirmLargeUploads = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(this.plugin.t('largeUploadThreshold'))
+      .addText(text => {
+        text.inputEl.type = 'number';
+        text.inputEl.min = '0';
+        text.inputEl.step = 'any';
+        text.setValue(String(this.plugin.settings.largeUploadThresholdMB)).onChange(async value => {
+          const threshold = Number(value);
+          if (!Number.isFinite(threshold) || threshold <= 0) return;
+          this.plugin.settings.largeUploadThresholdMB = threshold;
+          await this.plugin.saveSettings();
+        });
+        text.inputEl.addEventListener('blur', () => {
+          text.setValue(String(this.plugin.settings.largeUploadThresholdMB));
+        });
+      });
 
     new Setting(containerEl)
       .setName(this.plugin.t('downloadExternalImages'))
